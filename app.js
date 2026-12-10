@@ -112,7 +112,7 @@ function applyTheme(theme) {
   const next = theme === "light" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   localStorage.setItem(THEME_KEY, next);
-  document.querySelector('meta[name="theme-color"]').content = next === "light" ? "#606BD8" : "#04050a";
+  document.querySelector('meta[name="theme-color"]').content = next === "light" ? "#E6E9EF" : "#000000";
   for (const button of [document.getElementById("setup-theme"), document.getElementById("chat-theme")]) {
     button.innerHTML = next === "dark" ? sunIcon : moonIcon;
     button.setAttribute("aria-label", next === "dark" ? "Ubah ke mode terang" : "Ubah ke mode gelap");
@@ -128,9 +128,20 @@ function initials(name) {
   return String(name || "?").trim().split(/\s+/).slice(0, 2).map((part) => part.charAt(0)).join("").toUpperCase() || "?";
 }
 
+// UI restyle: colour tone (0-7) per member, presentation only.
+// Uses the member's position in the room so up to 8 members never share a colour.
+function toneOf(name) {
+  const index = currentMembers.findIndex((member) => member.name === name);
+  if (index >= 0) return String(index % 8);
+  let hash = 0;
+  for (const ch of String(name || "?")) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return String(hash % 8);
+}
+
 function avatar(name, size, extraClass = "", singleInitial = false) {
   const item = document.createElement("span");
   item.className = `avatar-fallback avatar-ring-muse ${extraClass}`.trim();
+  item.dataset.tone = toneOf(name);
   item.style.width = `${size}px`;
   item.style.height = `${size}px`;
   item.setAttribute("aria-hidden", "true");
@@ -627,6 +638,7 @@ function render(doc) {
     article.className = `ai-turn${own ? " is-owner" : ""}`;
     article.dataset.messageKey = messageKey(message);
     article.dataset.messageId = String(message.id || "");
+    article.dataset.tone = toneOf(message.from);
 
     const bubble = document.createElement("div");
     bubble.className = own ? "owner-bubble" : "muse-bubble";
