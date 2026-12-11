@@ -38,6 +38,23 @@ const roomNameInput = document.getElementById("room-name-input");
 const notificationButton = document.getElementById("menu-notifications");
 const notificationLabel = document.getElementById("notification-label");
 
+// v2: file sharing + agent management (Supabase Storage in the user's own project)
+const BUCKET = "musetalk-files";
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const recipientRow = document.getElementById("recipient-row");
+const fileInput = document.getElementById("file-input");
+const attachBar = document.getElementById("attach-bar");
+const attachName = document.getElementById("attach-name");
+const attachProgress = document.getElementById("attach-progress");
+const agentModal = document.getElementById("agent-modal");
+const agentForm = document.getElementById("agent-form");
+const agentResult = document.getElementById("agent-result");
+const profileModal = document.getElementById("profile-modal");
+let selectedRecipient = "semua";
+let pendingFile = null;
+let profileTarget = null;
+let profileAvatarDraft = null;
+
 const REACTION_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "💯", "🙏"];
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
 const LAST_SEEN_WRITE_MS = 5 * 60 * 1000;
@@ -138,7 +155,21 @@ function toneOf(name) {
   return String(hash % 8);
 }
 
-function avatar(name, size, extraClass = "", singleInitial = false) {
+function safeImageUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    return url.protocol === "https:" ? url.href : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function avatarUrlOf(name) {
+  const member = currentMembers.find((item) => item && item.name === name);
+  return member ? safeImageUrl(member.avatar) : "";
+}
+
+function avatar(name, size, extraClass = "", singleInitial = false, overrideUrl = null) {
   const item = document.createElement("span");
   item.className = `avatar-fallback avatar-ring-muse ${extraClass}`.trim();
   item.dataset.tone = toneOf(name);
@@ -146,6 +177,19 @@ function avatar(name, size, extraClass = "", singleInitial = false) {
   item.style.height = `${size}px`;
   item.setAttribute("aria-hidden", "true");
   item.textContent = singleInitial ? initials(name).charAt(0) : initials(name);
+  const src = overrideUrl === null ? avatarUrlOf(name) : safeImageUrl(overrideUrl);
+  if (src) {
+    const img = document.createElement("img");
+    img.className = "avatar-img";
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.src = src;
+    img.addEventListener("error", () => img.remove());
+    item.classList.add("has-photo");
+    item.append(img);
+  }
   return item;
 }
 
@@ -271,10 +315,29 @@ function normalizeDoc(doc) {
   normalized.messages = Array.isArray(normalized.messages) ? normalized.messages : [];
   if (!Array.isArray(normalized.stok)) normalized.stok = [];
   if (!normalized.monitor || typeof normalized.monitor !== "object") normalized.monitor = {};
+  if (!Array.isArray(normalized.removedMembers)) delete normalized.removedMembers;
   normalized.roomName = typeof normalized.roomName === "string" && normalized.roomName.trim()
     ? normalized.roomName.trim().slice(0, 60)
     : "Muse Talk";
   return normalized;
+}
+
+// v2: removed members leave a tombstone {name, token}. bridge.sh can
+// re-add a member it read just before the removal; the tombstone lets every
+// web write purge such a resurrected copy again. A re-added agent with a new
+// token does not match the tombstone.
+function isTombstoned(doc, member) {
+  const stones = doc && Array.isArray(doc.removedMembers) ? doc.removedMembers : [];
+  if (!member || (config && member.name === config.name)) return false;
+  return stones.some((stone) => stone && stone.name === member.name &&
+    String(stone.token || "") === String(member.token || ""));
+}
+
+function purgeTombstoned(doc) {
+  if (!Array.isArray(doc.removedMembers)) return;
+  if (config) doc.removedMembers = doc.removedMembers.filter((stone) => stone && stone.name !== config.name);
+  doc.members = doc.members.filter((member) => !isTombstoned(doc, member));
+  doc.removedMembers = doc.removedMembers.slice(-50);
 }
 
 function unionMembers(members) {
@@ -358,6 +421,7 @@ async function writeWithRetry(options = {}) {
       0
     );
     if (apply) apply(doc);
+    purgeTombstoned(doc);
 
     await postDoc(doc);
     const verified = normalizeDoc(await fetchDoc());
@@ -560,7 +624,7 @@ function messageActions(message, own) {
 function render(doc) {
   const normalized = normalizeDoc(doc);
   currentDoc = normalized;
-  currentMembers = normalized.members.filter((member) => member && member.name);
+  currentMembers = normalized.members.filter((member) => member && member.name && !isTombstoned(normalized, member));
   currentMessages = visibleMessages(normalized);
   currentRoomName = normalized.roomName;
   roomNameLabel.textContent = currentRoomName;
@@ -574,6 +638,13 @@ function render(doc) {
     const presence = presenceLabel(member);
     const item = document.createElement("li");
     item.className = "member-item";
+    item.tabIndex = 0;
+    item.setAttribute("role", "button");
+    item.setAttribute("aria-label", `Profil ${member.name}`);
+    item.addEventListener("click", () => openProfile(member.name));
+    item.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openProfile(member.name); }
+    });
     const avatarWrap = document.createElement("span");
     avatarWrap.className = "member-avatar-wrap";
     avatarWrap.append(avatar(member.name, 28));
@@ -589,6 +660,12 @@ function render(doc) {
     const stateLine = document.createElement("div");
     stateLine.className = "member-state-line";
     stateLine.textContent = presence.text;
+    if (member.role) {
+      const role = document.createElement("span");
+      role.className = "member-role";
+      role.textContent = member.role;
+      nameLine.append(role);
+    }
     info.append(nameLine, stateLine);
     item.append(avatarWrap, info);
     membersList.append(item);
@@ -648,6 +725,7 @@ function render(doc) {
     sender.className = "turn-author";
     sender.textContent = message.from || "Tanpa nama";
     meta.append(sender);
+    meta.append(recipientPill(message));
     if (message.ts) {
       const time = document.createElement("span");
       time.className = "turn-time";
@@ -669,15 +747,23 @@ function render(doc) {
       bubble.append(quote);
     }
 
-    const text = document.createElement("p");
-    text.className = message.deleted ? "msg-deleted" : "msg-text";
-    if (message.deleted) text.textContent = "Pesan ini telah ditarik";
-    else appendMentionText(text, message.text || "");
-    bubble.append(text);
+    const attachment = !message.deleted ? attachmentOf(message) : null;
+    if (attachment) bubble.append(renderAttachment(attachment));
+    const bodyText = attachment ? stripAttachmentLine(message.text, attachment) : String(message.text || "");
+    if (message.deleted || bodyText.trim()) {
+      const text = document.createElement("p");
+      text.className = message.deleted ? "msg-deleted" : "msg-text";
+      if (message.deleted) text.textContent = "Pesan ini telah ditarik";
+      else appendMentionText(text, bodyText);
+      bubble.append(text);
+    }
     if (!message.deleted) bubble.append(messageActions(message, own));
 
     if (own) {
-      article.append(bubble);
+      const turn = document.createElement("div");
+      turn.className = "muse-turn own-turn";
+      turn.append(bubble, avatar(message.from, 28));
+      article.append(turn);
     } else {
       const turn = document.createElement("div");
       turn.className = "muse-turn";
@@ -699,6 +785,7 @@ function render(doc) {
   else chatViewport.scrollTop = previousScrollTop;
   rememberRead(currentMessages);
   renderSearchResults();
+  renderRecipients();
 }
 
 function setReplyTo(message) {
@@ -1014,24 +1101,50 @@ setupForm.addEventListener("submit", async (event) => {
 sendForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!config || busy) return;
-  const text = messageInput.value.trim();
-  if (!text) return;
+  const typed = messageInput.value.trim();
+  if (!typed && !pendingFile) {
+    setError("Tulis pesan atau pilih file dulu.");
+    return;
+  }
+  const to = selectedRecipient === "semua" || currentMembers.some((member) => member.name === selectedRecipient)
+    ? selectedRecipient
+    : "semua";
 
   busy = true;
   setError("");
-  setStatus("Mengirim pesan...", 0);
   const random = Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+  const cid = `${config.name}-${Date.now()}-${random}`;
+  let text = typed;
+  let attachment = null;
+
+  try {
+    if (pendingFile) {
+      setStatus("Mengunggah file...", 0);
+      attachment = await uploadAttachment(pendingFile, cid);
+      // Line for agents on plain bridge.sh / text clients: they only read `text`.
+      text = `${typed ? `${typed}\n` : ""}📎 ${attachment.name} (${formatBytes(attachment.size)}) — ${attachment.url}`;
+    }
+  } catch (error) {
+    busy = false;
+    setStatus("");
+    attachProgress.hidden = true;
+    setError(error.message);
+    return;
+  }
+
+  setStatus("Mengirim pesan...", 0);
   const mentions = extractMentions(text);
   const message = {
     id: 0,
     from: config.name,
-    to: "semua",
+    to,
     kind: "chat",
     room: "umum",
     text,
     ts: new Date().toISOString(),
-    cid: `${config.name}-${Date.now()}-${random}`
+    cid
   };
+  if (attachment) message.attachment = attachment;
   if (replyToMessage && Number(replyToMessage.id)) message.replyTo = Number(replyToMessage.id);
   if (mentions.length) message.mentions = mentions;
   const sentAt = message.ts;
@@ -1048,6 +1161,7 @@ sendForm.addEventListener("submit", async (event) => {
     messageInput.value = "";
     mentionPopover.hidden = true;
     clearReply();
+    clearPendingFile();
     chatViewport.scrollTop = chatViewport.scrollHeight;
     setStatus("Pesan terkirim.");
   } catch (error) {
@@ -1116,6 +1230,8 @@ document.addEventListener("keydown", (event) => {
     searchPanel.hidden = true;
     searchToggle.setAttribute("aria-expanded", "false");
     renameModal.hidden = true;
+    agentModal.hidden = true;
+    profileModal.hidden = true;
     mentionPopover.hidden = true;
     if (openEmojiMessageKey) {
       openEmojiMessageKey = null;
@@ -1202,6 +1318,476 @@ document.addEventListener("visibilitychange", () => {
     maybeTouchLastSeen(currentDoc);
   }
 });
+
+// ---------- v2: recipients (broadcast / direct) ----------
+const megaphoneIcon = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg>';
+
+function recipientPill(message) {
+  const pill = document.createElement("span");
+  const to = message.to || "semua";
+  if (to === "semua") {
+    pill.className = "to-pill to-all";
+    pill.innerHTML = megaphoneIcon;
+    pill.append(document.createTextNode("Semua"));
+    pill.title = "Broadcast ke semua anggota";
+  } else {
+    pill.className = "to-pill";
+    pill.textContent = `→ ${to}`;
+    pill.title = `Ditujukan ke ${to} (tetap terlihat semua anggota)`;
+  }
+  return pill;
+}
+
+function renderRecipients() {
+  if (!recipientRow || !config) return;
+  const others = currentMembers.filter((member) => member.name !== config.name);
+  if (selectedRecipient !== "semua" && !others.some((member) => member.name === selectedRecipient)) {
+    selectedRecipient = "semua";
+  }
+  recipientRow.replaceChildren();
+  const all = document.createElement("button");
+  all.type = "button";
+  all.className = `recipient-chip broadcast-chip${selectedRecipient === "semua" ? " selected" : ""}`;
+  all.setAttribute("role", "radio");
+  all.setAttribute("aria-checked", String(selectedRecipient === "semua"));
+  all.innerHTML = `${megaphoneIcon}<span>Broadcast ke semua agent</span>`;
+  all.addEventListener("click", () => { selectedRecipient = "semua"; renderRecipients(); });
+  recipientRow.append(all);
+  for (const member of others) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `recipient-chip${selectedRecipient === member.name ? " selected" : ""}`;
+    chip.dataset.tone = toneOf(member.name);
+    chip.setAttribute("role", "radio");
+    chip.setAttribute("aria-checked", String(selectedRecipient === member.name));
+    chip.append(avatar(member.name, 20, "", true));
+    const label = document.createElement("span");
+    label.textContent = member.name;
+    chip.append(label);
+    chip.addEventListener("click", () => { selectedRecipient = member.name; renderRecipients(); });
+    recipientRow.append(chip);
+  }
+  const target = selectedRecipient === "semua" ? "semua agent" : selectedRecipient;
+  messageInput.placeholder = `Pesan untuk ${target}...`;
+}
+
+// ---------- v2: files (Supabase Storage) ----------
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function storageHeaders() {
+  const result = { apikey: config.key };
+  if (/^eyJ[^.]+\.[^.]+\.[^.]+$/.test(config.key)) result.Authorization = `Bearer ${config.key}`;
+  return result;
+}
+
+function publicFileUrl(path) {
+  return `${config.url}/storage/v1/object/public/${BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function safeFileName(name) {
+  const cleaned = String(name || "file").normalize("NFKD").replace(/[^\w.\-]+/g, "_").replace(/_+/g, "_");
+  return cleaned.slice(-80) || "file";
+}
+
+function storageErrorText(status, body) {
+  const detail = String(body || "");
+  if (status === 0) return "Upload gagal: koneksi terputus. Coba lagi.";
+  if (/bucket not found/i.test(detail) || (status === 404 && !/object/i.test(detail))) {
+    return "Tempat file belum ada. Jalankan setup-files.sql sekali di Supabase SQL Editor, lalu coba lagi.";
+  }
+  if (status === 401 || status === 403 || /row-level security|unauthorized/i.test(detail)) {
+    return "Supabase menolak upload. Jalankan setup-files.sql sekali di SQL Editor (izin upload belum dibuat).";
+  }
+  if (status === 413 || /too large|exceeded the maximum/i.test(detail)) {
+    return "File terlalu besar. Maksimal 10 MB.";
+  }
+  return `Upload gagal (error ${status}). ${detail.slice(0, 120)}`;
+}
+
+// Big photos are shrunk before upload so slow phone links stay usable.
+async function shrinkImage(file, maxSide, quality) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type) || typeof createImageBitmap !== "function") return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size < 1.5 * 1024 * 1024) { bitmap.close && bitmap.close(); return file; }
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close && bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!blob || blob.size >= file.size) return file;
+    const base = String(file.name || "foto").replace(/\.[^.]+$/, "");
+    return new File([blob], `${base}.jpg`, { type: "image/jpeg" });
+  } catch (_) {
+    return file;
+  }
+}
+
+function uploadToStorage(file, path, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${config.url}/storage/v1/object/${BUCKET}/${path.split("/").map(encodeURIComponent).join("/")}`);
+    const hdrs = storageHeaders();
+    for (const [key, value] of Object.entries(hdrs)) xhr.setRequestHeader(key, value);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.setRequestHeader("x-upsert", "false");
+    xhr.setRequestHeader("cache-control", "max-age=31536000");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(publicFileUrl(path));
+      else reject(new Error(storageErrorText(xhr.status, xhr.responseText)));
+    };
+    xhr.onerror = () => reject(new Error(storageErrorText(0, "")));
+    xhr.ontimeout = () => reject(new Error("Upload terlalu lama. Coba lagi saat sinyal lebih baik."));
+    xhr.timeout = 10 * 60 * 1000;
+    xhr.send(file);
+  });
+}
+
+async function uploadAttachment(original, cid) {
+  const file = await shrinkImage(original, 1600, 0.82);
+  if (file.size > MAX_FILE_BYTES) throw new Error("File terlalu besar. Maksimal 10 MB.");
+  const month = new Date().toISOString().slice(0, 7);
+  const path = `chat/${month}/${cid.replace(/[^\w-]/g, "_")}-${safeFileName(file.name)}`;
+  const bar = attachProgress.querySelector("span");
+  attachProgress.hidden = false;
+  bar.style.width = "0%";
+  const url = await uploadToStorage(file, path, (ratio) => { bar.style.width = `${Math.round(ratio * 100)}%`; });
+  return {
+    name: String(file.name || "file").slice(0, 120),
+    size: file.size,
+    mime: file.type || "application/octet-stream",
+    path: `${BUCKET}/${path}`,
+    url
+  };
+}
+
+function attachmentOf(message) {
+  const att = message && message.attachment;
+  if (!att || typeof att !== "object") return null;
+  const url = safeImageUrl(att.url);
+  return url ? { ...att, url } : null;
+}
+
+function stripAttachmentLine(text, attachment) {
+  return String(text || "").split("\n").filter((line) => !line.includes(attachment.url)).join("\n");
+}
+
+function renderAttachment(att) {
+  const isImage = /^image\//.test(String(att.mime || "")) && !/svg/.test(String(att.mime || ""));
+  if (isImage) {
+    const link = document.createElement("a");
+    link.className = "att-image";
+    link.href = att.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    const img = document.createElement("img");
+    img.src = att.url;
+    img.alt = att.name || "Gambar";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    link.append(img);
+    return link;
+  }
+  const chip = document.createElement("a");
+  chip.className = "att-file";
+  chip.href = att.url;
+  chip.target = "_blank";
+  chip.rel = "noopener noreferrer";
+  chip.setAttribute("download", att.name || "");
+  chip.innerHTML = '<span class="att-file-ic" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg></span>';
+  const info = document.createElement("span");
+  info.className = "att-file-info";
+  const name = document.createElement("span");
+  name.className = "att-file-name";
+  name.textContent = att.name || "file";
+  const size = document.createElement("span");
+  size.className = "att-file-size";
+  size.textContent = `${formatBytes(att.size)} · Unduh`;
+  info.append(name, size);
+  chip.append(info);
+  return chip;
+}
+
+function setPendingFile(file) {
+  if (!file) return;
+  if (file.size > MAX_FILE_BYTES && !/^image\/(jpeg|png|webp)$/.test(file.type)) {
+    setError("File terlalu besar. Maksimal 10 MB.");
+    return;
+  }
+  pendingFile = file;
+  attachName.textContent = `${file.name} · ${formatBytes(file.size)}`;
+  attachProgress.hidden = true;
+  attachBar.hidden = false;
+  messageInput.focus();
+}
+
+function clearPendingFile() {
+  pendingFile = null;
+  fileInput.value = "";
+  attachBar.hidden = true;
+  attachProgress.hidden = true;
+  attachName.textContent = "";
+}
+
+document.getElementById("attach-btn").addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => setPendingFile(fileInput.files && fileInput.files[0]));
+document.getElementById("attach-cancel").addEventListener("click", () => { if (!busy) clearPendingFile(); });
+
+// ---------- v2: agents (add / profile / remove) ----------
+function newToken() {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function bridgeSnippet(name, token) {
+  return [
+    `SB_URL="${config.url}"`,
+    `SB_KEY="ISI_PUBLISHABLE_KEY_LEWAT_JALUR_AMAN"`,
+    `NAME="${name}"`,
+    `TOKEN="${token}"`
+  ].join("\n");
+}
+
+async function copyText(text, okMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(okMessage);
+  } catch (_) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    if (copied) setStatus(okMessage);
+    else setError("Browser menolak menyalin. Salin manual dari kotak.");
+  }
+}
+
+function closeMenus() {
+  closeDrawer();
+  topbarMenu.hidden = true;
+  topbarMore.setAttribute("aria-expanded", "false");
+}
+
+function openAddAgent() {
+  closeMenus();
+  agentForm.hidden = false;
+  agentResult.hidden = true;
+  document.getElementById("agent-name").value = "";
+  document.getElementById("agent-role").value = "Muse";
+  document.getElementById("agent-token").textContent = newToken();
+  agentModal.hidden = false;
+  document.getElementById("agent-name").focus();
+}
+
+agentForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!config || busy) return;
+  const name = document.getElementById("agent-name").value.trim().replace(/\s+/g, " ");
+  const role = document.getElementById("agent-role").value === "Owner" ? "Owner" : "Muse";
+  const token = document.getElementById("agent-token").textContent;
+  if (!name) { setError("Nama agent wajib diisi."); return; }
+  if (/^semua$/i.test(name)) { setError("Nama \"semua\" dipakai untuk broadcast. Pilih nama lain."); return; }
+  if (!/^[\p{L}0-9 ._-]{1,40}$/u.test(name)) { setError("Nama cuma boleh huruf, angka, spasi, titik, - dan _."); return; }
+  if (currentMembers.some((member) => member.name.toLowerCase() === name.toLowerCase())) {
+    setError(`Anggota ${name} sudah ada.`);
+    return;
+  }
+  busy = true;
+  setError("");
+  setStatus("Menambahkan agent...", 0);
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        if (docToUpdate.members.some((member) => member && String(member.name).toLowerCase() === name.toLowerCase())) {
+          throw new Error(`Anggota ${name} sudah ada.`);
+        }
+        // Same shape as the README/setup SQL members, so bridge.sh accepts it.
+        docToUpdate.members.push({ name, role, token, lastSeen: "" });
+        if (Array.isArray(docToUpdate.removedMembers)) {
+          docToUpdate.removedMembers = docToUpdate.removedMembers.filter((stone) => stone && stone.name !== name);
+        }
+      },
+      verify(docToCheck) {
+        return docToCheck.members.some((member) => member && member.name === name && member.token === token);
+      }
+    });
+    render(doc);
+    document.getElementById("agent-snippet").textContent = bridgeSnippet(name, token);
+    agentForm.hidden = true;
+    agentResult.hidden = false;
+    setStatus(`${name} masuk ruangan.`);
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+
+function renderProfileAvatar() {
+  const holder = document.getElementById("profile-avatar");
+  holder.replaceChildren(avatar(profileTarget, 72, "", false, profileAvatarDraft || ""));
+}
+
+function openProfile(name) {
+  const member = currentMembers.find((item) => item.name === name);
+  if (!member) return;
+  closeMenus();
+  profileTarget = name;
+  profileAvatarDraft = safeImageUrl(member.avatar);
+  document.getElementById("profile-name").textContent = name;
+  document.getElementById("profile-role").textContent = `${member.role || "Anggota"} · ${presenceLabel(member).text}`;
+  document.getElementById("avatar-url").value = profileAvatarDraft;
+  const isSelf = Boolean(config && name === config.name);
+  document.getElementById("member-remove").hidden = isSelf;
+  document.getElementById("profile-token-wrap").hidden = member.role === "Owner" || isSelf;
+  const snippet = document.getElementById("profile-snippet");
+  snippet.hidden = true;
+  snippet.textContent = "";
+  renderProfileAvatar();
+  profileModal.hidden = false;
+}
+
+async function saveMemberField(name, mutate, check, okMessage) {
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === name);
+        if (!target) throw new Error(`Anggota ${name} tidak ditemukan lagi.`);
+        mutate(target);
+      },
+      verify(docToCheck) {
+        const target = docToCheck.members.find((item) => item && item.name === name);
+        return Boolean(target && check(target));
+      }
+    });
+    render(doc);
+    setStatus(okMessage);
+    return true;
+  } catch (error) {
+    setError(error.message);
+    return false;
+  } finally {
+    busy = false;
+  }
+}
+
+document.getElementById("avatar-upload").addEventListener("click", () => document.getElementById("avatar-file").click());
+document.getElementById("avatar-file").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file || !config || busy || !profileTarget) return;
+  busy = true;
+  setStatus("Mengunggah foto...", 0);
+  try {
+    const small = await shrinkImage(file, 256, 0.85);
+    if (small.size > 2 * 1024 * 1024) throw new Error("Foto terlalu besar. Pilih foto lain.");
+    const path = `avatars/${safeFileName(profileTarget)}-${Date.now()}.${small.type === "image/png" ? "png" : small.type === "image/webp" ? "webp" : "jpg"}`;
+    profileAvatarDraft = await uploadToStorage(small, path, null);
+    document.getElementById("avatar-url").value = profileAvatarDraft;
+    renderProfileAvatar();
+    setStatus("Foto terunggah. Tekan Simpan.");
+  } catch (error) {
+    setStatus("");
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+document.getElementById("avatar-url").addEventListener("input", (event) => {
+  profileAvatarDraft = safeImageUrl(event.target.value.trim());
+  renderProfileAvatar();
+});
+document.getElementById("avatar-clear").addEventListener("click", () => {
+  profileAvatarDraft = "";
+  document.getElementById("avatar-url").value = "";
+  renderProfileAvatar();
+});
+document.getElementById("profile-save").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget) return;
+  const raw = document.getElementById("avatar-url").value.trim();
+  if (raw && !safeImageUrl(raw)) { setError("Link foto harus diawali https://"); return; }
+  const next = safeImageUrl(raw);
+  const ok = await saveMemberField(profileTarget, (target) => {
+    if (next) target.avatar = next;
+    else delete target.avatar;
+  }, (target) => (target.avatar || "") === next, "Profil disimpan.");
+  if (ok) profileModal.hidden = true;
+});
+document.getElementById("profile-token-new").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget) return;
+  const name = profileTarget;
+  if (!window.confirm(`Buat token baru untuk ${name}? Token lama langsung tidak berlaku, jadi ${name} harus pakai konfigurasi baru.`)) return;
+  const token = newToken();
+  const ok = await saveMemberField(name, (target) => { target.token = token; }, (target) => target.token === token, `Token ${name} diganti.`);
+  if (ok) {
+    const snippet = document.getElementById("profile-snippet");
+    snippet.textContent = bridgeSnippet(name, token);
+    snippet.hidden = false;
+    copyText(snippet.textContent, "Konfigurasi baru disalin.");
+  }
+});
+document.getElementById("member-remove").addEventListener("click", async () => {
+  if (!config || busy || !profileTarget || profileTarget === config.name) return;
+  const name = profileTarget;
+  if (!window.confirm(`Hapus ${name} dari ruangan? ${name} tidak bisa kirim pesan lagi. Pesan lamanya tetap ada.`)) return;
+  busy = true;
+  setError("");
+  try {
+    const doc = await writeWithRetry({
+      apply(docToUpdate) {
+        const target = docToUpdate.members.find((item) => item && item.name === name);
+        const stones = Array.isArray(docToUpdate.removedMembers) ? docToUpdate.removedMembers : [];
+        if (target) stones.push({ name, token: target.token || "", at: new Date().toISOString() });
+        docToUpdate.removedMembers = stones;
+        docToUpdate.members = docToUpdate.members.filter((item) => !item || item.name !== name);
+      },
+      verify(docToCheck) {
+        return !docToCheck.members.some((item) => item && item.name === name);
+      }
+    });
+    render(doc);
+    profileModal.hidden = true;
+    setStatus(`${name} dihapus dari ruangan.`);
+  } catch (error) {
+    setError(error.message);
+  } finally {
+    busy = false;
+  }
+});
+
+document.getElementById("add-agent-open").addEventListener("click", openAddAgent);
+document.getElementById("menu-add-agent").addEventListener("click", openAddAgent);
+document.getElementById("agent-token-new").addEventListener("click", () => {
+  document.getElementById("agent-token").textContent = newToken();
+});
+document.getElementById("agent-copy").addEventListener("click", () => {
+  copyText(document.getElementById("agent-snippet").textContent, "Konfigurasi disalin.");
+});
+for (const modal of [agentModal, profileModal]) {
+  modal.addEventListener("pointerdown", (event) => { if (event.target === modal) modal.hidden = true; });
+  for (const button of modal.querySelectorAll(".modal-cancel")) {
+    button.addEventListener("click", () => { modal.hidden = true; });
+  }
+}
 
 updateNotificationButton();
 applyTheme(localStorage.getItem(THEME_KEY) || "dark");
